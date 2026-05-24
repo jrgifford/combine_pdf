@@ -213,6 +213,17 @@ new_pdf << CombinePDF.load(pdf_file, allow_optional_content: true)
 attachments.each { |att| new_pdf << CombinePDF.load(att, allow_optional_content: true) }
 ```
 
+For untrusted PDFs, `CombinePDF.load` and `CombinePDF.parse` accept resource limits such as
+`max_input_bytes`, `max_stream_bytes`, `max_decompressed_bytes`, `max_compression_ratio`,
+`max_parse_depth`, `max_catalog_depth`, `max_objects`, `max_pages`, `max_pdf_name_bytes`, and
+`max_pdf_names`. CombinePDF preserves interactive PDF features by default when merging. Use
+`sanitize: true` to strip active content such as JavaScript actions, launch actions, embedded-file
+name trees, rendition/rich-media entries, AcroForms, and XFA data:
+
+```ruby
+pdf = CombinePDF.load("untrusted.pdf", max_input_bytes: 20 * 1024 * 1024, sanitize: true)
+```
+
 Demo
 ====
 

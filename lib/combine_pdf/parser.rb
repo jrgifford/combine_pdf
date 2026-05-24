@@ -23,6 +23,13 @@ module CombinePDF
   # This is an internal class. you don't need it.
   class PDFParser
     # @!visibility private
+    DEFAULT_MAX_PARSE_DEPTH = 1_000
+    DEFAULT_MAX_CATALOG_DEPTH = 1_000
+    DEFAULT_MAX_OBJECTS = 100_000
+    DEFAULT_MAX_PAGES = 100_000
+    DEFAULT_MAX_STREAM_BYTES = 100 * 1024 * 1024
+    DEFAULT_MAX_PDF_NAME_BYTES = 1_024
+    DEFAULT_MAX_PDF_NAMES = 100_000
 
     # the array containing all the parsed data (PDF Objects)
     attr_reader :parsed
@@ -33,7 +40,7 @@ module CombinePDF
     # they are mainly to used to know if the file is (was) encrypted and to get more details.
     attr_reader :info_object, :root_object, :names_object, :forms_object, :outlines_object, :metadata
 
-    attr_reader :allow_optional_content, :raise_on_encrypted
+    attr_reader :allow_optional_content, :raise_on_encrypted, :sanitize_active_content
     # when creating a parser, it is important to set the data (String) we wish to parse.
     #
     # <b>the data is required and it is not possible to set the data at a later stage</b>
@@ -41,7 +48,7 @@ module CombinePDF
     # string:: the data to be parsed, as a String object.
     def initialize(string, options = {})
       raise TypeError, "couldn't parse data, expecting type String" unless string.is_a? String
-      @string_to_parse = (string.frozen? ? string.dup : string).force_encoding(Encoding::ASCII_8BIT)
+      @string_to_parse = string.dup.force_encoding(Encoding::ASCII_8BIT)
       @literal_strings = [].dup
       @hex_strings = [].dup
       @streams = [].dup
@@ -59,6 +66,18 @@ module CombinePDF
       @scanner = nil
       @allow_optional_content = options[:allow_optional_content]
       @raise_on_encrypted = options[:raise_on_encrypted]
+      @sanitize_active_content = options[:sanitize] || options[:sanitize_active_content]
+      @max_parse_depth = options.fetch(:max_parse_depth, DEFAULT_MAX_PARSE_DEPTH)
+      @max_catalog_depth = options.fetch(:max_catalog_depth, DEFAULT_MAX_CATALOG_DEPTH)
+      @max_objects = options.fetch(:max_objects, DEFAULT_MAX_OBJECTS)
+      @max_pages = options.fetch(:max_pages, DEFAULT_MAX_PAGES)
+      @max_stream_bytes = options.fetch(:max_stream_bytes, DEFAULT_MAX_STREAM_BYTES)
+      @max_pdf_name_bytes = options.fetch(:max_pdf_name_bytes, DEFAULT_MAX_PDF_NAME_BYTES)
+      @max_pdf_names = options.fetch(:max_pdf_names, DEFAULT_MAX_PDF_NAMES)
+      @pdf_name_cache = {}
+      @filter_options = {}
+      @filter_options[:max_decompressed_bytes] = options[:max_decompressed_bytes] if options.key?(:max_decompressed_bytes)
+      @filter_options[:max_compression_ratio] = options[:max_compression_ratio] if options.key?(:max_compression_ratio)
     end
 
     # parse the data in the new parser (the data already set through the initialize / new method)
@@ -78,6 +97,7 @@ module CombinePDF
         end
       end
       @parsed = _parse_
+      enforce_limit!(:max_objects, @parsed.length, @max_objects, 'PDF object count')
       # puts @parsed
 
       unless (@parsed.select { |i| !i.is_a?(Hash) }).empty?
@@ -113,7 +133,7 @@ module CombinePDF
           o = @parsed[i]
           next unless o.is_a?(Hash) && o[:Type] == :ObjStm
           ## un-encode (using the correct filter) the object streams
-          PDFFilter.inflate_object o
+          PDFFilter.inflate_object o, @filter_options
           # puts "Object Stream Found:", o[:raw_stream_content]
           ## extract objects from stream
           @scanner = StringScanner.new o[:raw_stream_content]
@@ -137,6 +157,7 @@ module CombinePDF
         break unless found_object_streams
         @parsed.flatten!
         @parsed.compact!
+        enforce_limit!(:max_objects, @parsed.length, @max_objects, 'PDF object count')
       end
 
       #
@@ -207,7 +228,8 @@ module CombinePDF
     # the actual recoursive parsing is done here.
     #
     # this is an internal function, but it was left exposed for posible future features.
-    def _parse_
+    def _parse_(depth = 0)
+      enforce_limit!(:max_parse_depth, depth, @max_parse_depth, 'PDF structure nesting')
       out = []
       str = ''
       fresh = true
@@ -225,7 +247,7 @@ module CombinePDF
         # 	puts "next is #{@scanner.peek 8}"
         # end unless (last == out.count) || (-1 == (last = out.count))
         if @scanner.scan(/\[/)
-          out << _parse_
+          out << _parse_(depth + 1)
         ##########################################
         ## Parse a Name
         ##########################################
@@ -234,7 +256,7 @@ module CombinePDF
         # all allowed regular caracters between ! and ~ : /[\x21-\x24\x26\x27\x2a-\x2e\x30-\x3b\x3d\x3f-\x5a\x5c\x5e-\x7a\x7c\x7e]+
         # all characters that aren't white space or special: /[^\x00\x09\x0a\x0c\x0d\x20\x28\x29\x3c\x3e\x5b\x5d\x7b\x7d\x2f\x25]+
         elsif str = @scanner.scan(/\/[^\x00\x09\x0a\x0c\x0d\x20\x28\x29\x3c\x3e\x5b\x5d\x7b\x7d\x2f\x25]*/)
-          out << (str[1..-1].gsub(/\#[0-9a-fA-F]{2}/) { |a| a[1..2].hex.chr }).to_sym
+          out << pdf_name_to_symbol(str)
           # warn "CombinePDF detected name: #{out.last.to_s}"
         ##########################################
         ## Parse a Number
@@ -345,7 +367,7 @@ module CombinePDF
         ## parse a Dictionary
         ##########################################
         elsif @scanner.scan(/<</)
-          data = _parse_
+          data = _parse_(depth + 1)
           obj = {}
           obj[data.shift] = data.shift while data[0]
           out << obj
@@ -381,6 +403,7 @@ module CombinePDF
           length = 0 if(length < 0)
           length -= 1 if(@scanner.string[old_pos + length - 1] == "\n") 
           length -= 1 if(@scanner.string[old_pos + length - 1] == "\r") 
+          enforce_limit!(:max_stream_bytes, length, @max_stream_bytes, 'PDF stream')
           str = (length > 0) ? @scanner.string.slice(old_pos, length) : +''
 
           # warn "CombinePDF parser: detected Stream #{str.length} bytes long #{str[0..3]}...#{str[-4..-1]}"
@@ -429,7 +452,7 @@ module CombinePDF
         ##########################################
         elsif @scanner.scan(/trailer/)
           if @scanner.skip_until(/<</)
-            data = _parse_
+            data = _parse_(depth + 1)
             (@root_object ||= {}).clear
             @root_object[data.shift] = data.shift while data[0]
           end
@@ -509,8 +532,43 @@ module CombinePDF
 
     protected
 
+    def pdf_name_to_symbol(raw_name)
+      name = raw_name[1..-1].gsub(/\#[0-9a-fA-F]{2}/) { |a| a[1..2].hex.chr }
+      enforce_limit!(:max_pdf_name_bytes, name.bytesize, @max_pdf_name_bytes, 'PDF name')
+
+      cached = @pdf_name_cache[name]
+      return cached if cached
+
+      enforce_limit!(:max_pdf_names, @pdf_name_cache.length + 1, @max_pdf_names, 'PDF name count')
+      @pdf_name_cache[name] = name.to_sym
+    end
+
+    def enforce_limit!(option_name, value, limit, label)
+      return unless limit && value > limit
+
+      suffix = case option_name
+               when :max_parse_depth
+                 'levels'
+               when :max_catalog_depth
+                 'levels'
+               when :max_objects
+                 'objects'
+               when :max_pages
+                 'pages'
+               when :max_stream_bytes, :max_pdf_name_bytes
+                 'bytes'
+               when :max_pdf_names
+                 'names'
+               else
+                 option_name.to_s
+               end
+      raise ParsingError, "#{label} exceeds #{limit} #{suffix}"
+    end
+
     # resets cataloging and pages
-    def catalog_pages(catalogs = nil, inheritance_hash = {})
+    def catalog_pages(catalogs = nil, inheritance_hash = {}, depth = 0, visited = nil)
+      enforce_limit!(:max_catalog_depth, depth, @max_catalog_depth, 'PDF catalog traversal depth')
+      visited ||= Set.new.compare_by_identity
       unless catalogs
 
         if root_object[:Root]
@@ -525,17 +583,23 @@ module CombinePDF
         unless catalogs
           raise ParsingError, "Unknown error - parsed data doesn't contain a cataloged object!"
         end
+        @catalog_page_count = 0
       end
       if catalogs.is_a?(Array)
-        catalogs.each { |c| catalog_pages(c, inheritance_hash) unless c.nil? }
+        catalogs.each { |c| catalog_pages(c, inheritance_hash, depth + 1, visited) unless c.nil? }
       elsif catalogs.is_a?(Hash)
         if catalogs[:is_reference_only]
           if catalogs[:referenced_object]
-            catalog_pages(catalogs[:referenced_object], inheritance_hash)
+            catalog_pages(catalogs[:referenced_object], inheritance_hash, depth + 1, visited)
           else
             warn "couldn't follow reference!!! #{catalogs} not found!"
           end
         else
+          if visited.include?(catalogs)
+            raise ParsingError, 'Circular PDF catalog/page tree reference detected'
+          end
+          visited << catalogs unless catalogs[:Type] == :Page
+
           unless catalogs[:Type] == :Page
             if (catalogs[:AS] || catalogs[:OCProperties]) && !@allow_optional_content
               raise ParsingError, "Optional Content PDF files aren't supported and their pages cannot be safely extracted."
@@ -570,6 +634,8 @@ module CombinePDF
 
           case catalogs[:Type]
           when :Page
+            @catalog_page_count += 1
+            enforce_limit!(:max_pages, @catalog_page_count, @max_pages, 'PDF page count')
 
             catalogs[:MediaBox] ||= inheritance_hash[:MediaBox] if inheritance_hash[:MediaBox]
             catalogs[:CropBox] ||= inheritance_hash[:CropBox] if inheritance_hash[:CropBox]
@@ -608,7 +674,7 @@ module CombinePDF
 
             catalogs.instance_eval { extend Page_Methods }
           when :Pages
-            catalog_pages(catalogs[:Kids], inheritance_hash.dup) unless catalogs[:Kids].nil?
+            catalog_pages(catalogs[:Kids], inheritance_hash.dup, depth + 1, visited) unless catalogs[:Kids].nil?
           when :Catalog
             @forms_object.update((catalogs[:AcroForm][:referenced_object] || catalogs[:AcroForm]), &HASH_UPDATE_PROC_FOR_NEW) if catalogs[:AcroForm]
             @names_object.update((catalogs[:Names][:referenced_object] || catalogs[:Names]), &HASH_UPDATE_PROC_FOR_NEW) if catalogs[:Names]
@@ -618,7 +684,7 @@ module CombinePDF
               dests_arry = ((dests_arry[:referenced_object] || dests_arry)[:Names] ||= [])
               ((catalogs[:Dests][:referenced_object] || catalogs[:Dests])[:referenced_object] || (catalogs[:Dests][:referenced_object] || catalogs[:Dests])).each {|k,v| next if CombinePDF::PDF::PRIVATE_HASH_KEYS.include?(k); dests_arry << unify_string(k.to_s); dests_arry << v; }
             end
-            catalog_pages(catalogs[:Pages], inheritance_hash.dup) unless catalogs[:Pages].nil?
+            catalog_pages(catalogs[:Pages], inheritance_hash.dup, depth + 1, visited) unless catalogs[:Pages].nil?
           end
         end
       end

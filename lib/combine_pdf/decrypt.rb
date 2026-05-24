@@ -66,10 +66,7 @@ module CombinePDF
       end
       # rebuild stream lengths?
       @objects
-    rescue => e
-      puts e
-      puts e.message
-      puts e.backtrace.join("\n")
+    rescue
       raise_encrypted_error
     end
 
@@ -183,8 +180,6 @@ module CombinePDF
     end
 
     def raise_encrypted_error(object = nil)
-      object ||= @encryption_dictionary.to_s.split(',').join("\n")
-      warn "Data raising exception:\n #{object.to_s.split(',').join("\n")}"
       raise EncryptionError, 'File is encrypted - not supported.'
     end
 

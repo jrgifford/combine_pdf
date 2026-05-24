@@ -185,6 +185,48 @@ module CombinePDF
     end
 
     POSSIBLE_NAME_TREES = [:Dests, :AP, :Pages, :IDS, :Templates, :URLS, :JavaScript, :EmbeddedFiles, :AlternatePresentations, :Renditions].to_set.freeze
+    ACTIVE_NAME_TREES = [:JavaScript, :EmbeddedFiles, :AlternatePresentations, :Renditions].to_set.freeze
+    ACTIVE_CONTENT_KEYS = [:AA, :A, :OpenAction, :JS, :JavaScript, :Launch, :RichMedia, :Renditions, :EmbeddedFiles,
+                           :AlternatePresentations, :AcroForm, :XFA].to_set.freeze
+    ACTIVE_ACTION_TYPES = [:JavaScript, :Launch, :Rendition, :RichMediaExecute, :Movie, :Sound, :SubmitForm,
+                           :ImportData, :GoToE, :GoToR, :URI].to_set.freeze
+
+    def sanitize_active_content!
+      @names = actual_value(@names) if @names
+      ACTIVE_NAME_TREES.each { |key| @names.delete(key) } if @names.is_a?(Hash)
+      @forms_data = nil
+
+      visited = Set.new.compare_by_identity
+      [@objects, @info, @names, @outlines, @viewer_preferences].each do |object|
+        sanitize_active_content_object(object, visited)
+      end
+
+      self
+    end
+
+    def sanitize_active_content_object(object, visited)
+      return object unless object.is_a?(Hash) || object.is_a?(Array)
+      return object if visited.include?(object)
+
+      visited << object
+      if object.is_a?(Array)
+        object.each { |item| sanitize_active_content_object(item, visited) }
+      elsif object.is_a?(Hash)
+        if object[:referenced_object]
+          sanitize_active_content_object(object[:referenced_object], visited)
+        end
+
+        if ACTIVE_ACTION_TYPES.include?(actual_value(object[:S]))
+          object.clear
+          return object
+        end
+
+        ACTIVE_CONTENT_KEYS.each { |key| object.delete(key) }
+        ACTIVE_NAME_TREES.each { |key| object.delete(key) }
+        object.each_value { |value| sanitize_active_content_object(value, visited) }
+      end
+      object
+    end
 
     def rebuild_names(name_tree = nil, base = 'CombinePDF_0000000')
       base = +base

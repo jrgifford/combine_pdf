@@ -18,6 +18,9 @@ module CombinePDF
     module_function
 
     # @!visibility private
+    DEFAULT_MAX_DECOMPRESSED_BYTES = 100 * 1024 * 1024
+    DEFAULT_MAX_COMPRESSION_RATIO = 1_000.0
+    INFLATE_CHUNK_SIZE = 16 * 1024
 
     # deflate / compress an object.
     #
@@ -32,7 +35,7 @@ module CombinePDF
     # inflate / decompress an object
     #
     # object:: object to decompress.
-    def inflate_object(object = nil)
+    def inflate_object(object = nil, options = {})
       return false unless object.is_a?(Hash)
       filter_array = object[:Filter]
       if filter_array.is_a?(Hash) && filter_array[:is_reference_only]
@@ -65,14 +68,7 @@ module CombinePDF
               raise_unsupported_error params_array[0]
             end
           else
-            inflator = Zlib::Inflate.new
-
-            object[:raw_stream_content] = inflator.inflate object[:raw_stream_content]
-            begin
-              inflator.finish
-            rescue
-            end
-            inflator.close
+            object[:raw_stream_content] = inflate_stream(object[:raw_stream_content], options)
             object[:Length] = object[:raw_stream_content].bytesize
           end
         when nil
@@ -89,6 +85,47 @@ module CombinePDF
     end
 
     protected
+
+    def inflate_stream(stream, options = {})
+      compressed = stream.to_s.b
+      max_bytes = options.fetch(:max_decompressed_bytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
+      max_ratio = options.fetch(:max_compression_ratio, DEFAULT_MAX_COMPRESSION_RATIO)
+      inflated = ''.b
+      inflator = Zlib::Inflate.new
+
+      compressed.bytes.each_slice(INFLATE_CHUNK_SIZE) do |slice|
+        chunk = slice.pack('C*').force_encoding(Encoding::ASCII_8BIT)
+        inflator.inflate(chunk) do |output|
+          inflated << output
+          validate_inflated_size!(inflated.bytesize, compressed.bytesize, max_bytes, max_ratio)
+        end
+      end
+
+      begin
+        inflator.finish do |output|
+          inflated << output
+          validate_inflated_size!(inflated.bytesize, compressed.bytesize, max_bytes, max_ratio)
+        end
+      rescue Zlib::BufError
+      ensure
+        inflator.close
+      end
+
+      inflated.force_encoding(Encoding::ASCII_8BIT)
+    end
+
+    def validate_inflated_size!(bytesize, compressed_bytesize, max_bytes, max_ratio)
+      if max_bytes && bytesize > max_bytes
+        raise ParsingError, "Decompressed PDF stream exceeds #{max_bytes} bytes"
+      end
+
+      return unless max_ratio && compressed_bytesize.positive?
+      return unless bytesize.to_f / compressed_bytesize > max_ratio
+
+      raise ParsingError, "Decompressed PDF stream exceeds compression ratio #{max_ratio}"
+    end
+
+    module_function :inflate_stream, :validate_inflated_size!
 
     def raise_unsupported_error(object = {})
       raise "Filter #{object} unsupported. couldn't deflate object"

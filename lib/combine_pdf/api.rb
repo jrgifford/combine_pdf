@@ -9,7 +9,8 @@ module CombinePDF
   def load(file_name = '', options = {})
     raise TypeError, "couldn't parse data, expecting type String" unless file_name.is_a?(String) || file_name.is_a?(Pathname)
     return PDF.new if file_name == ''
-    PDF.new(PDFParser.new(IO.read(file_name, mode: 'rb').force_encoding(Encoding::ASCII_8BIT), options))
+    assert_input_size!(File.size(file_name), options[:max_input_bytes]) if options[:max_input_bytes] && File.file?(file_name)
+    parse(IO.read(file_name, mode: 'rb').force_encoding(Encoding::ASCII_8BIT), options)
   end
 
   # creats a new PDF object.
@@ -38,7 +39,14 @@ module CombinePDF
   # data:: is a string that represents the content of a PDF file.
   def parse(data, options = {})
     raise TypeError, "couldn't parse and data, expecting type String" unless data.is_a? String
+    assert_input_size!(data.bytesize, options[:max_input_bytes]) if options[:max_input_bytes]
     PDF.new(PDFParser.new(data, options))
+  end
+
+  def assert_input_size!(bytesize, max_input_bytes)
+    return if bytesize <= max_input_bytes
+
+    raise ParsingError, "PDF input exceeds #{max_input_bytes} bytes"
   end
 
   # makes a PDFWriter object
